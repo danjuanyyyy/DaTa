@@ -92,21 +92,12 @@ if __name__ == '__main__':
     parser.add_argument('--devices', type=str, default='0,1', help='device ids of multile gpus')
     parser.add_argument('--test_flop', action='store_true', default=False, help='See utils/tools for usage')
 
-    #PatchMixer
+    #DaTa
     parser.add_argument('--mixer_kernel_size', type=int, default=8, help='patchmixer-kernel')
     # parser.add_argument('--a', type=int, default=1, help='degree of patches aggregation, limited to 1-N, other value for N')
     parser.add_argument('--loss_flag', type=int, default=2, help='loss function flag, 0 for MSE, 1 for MAE, 2 for both of MSE & MAE, 3 for SmoothL1loss')
-
     parser.add_argument('--alpha_init', type=float, default=0.5, help='dyt-alpha')
-    parser.add_argument('--reduced_nvals', type=int, default=64, help='dimension after variable projection')
-    parser.add_argument('--use_var_proj', type=int, default=0, help='whether to use variable projection layer')
-    # 添加用于 Tucker 分解的秩参数
-    parser.add_argument('--rank1', type=int, default=None, help='Rank for the first Tucker decomposition layer')
-    parser.add_argument('--rank2', type=int, default=None, help='Rank for the second Tucker decomposition layer')
-    #moe
-    parser.add_argument('--num_experts', type=int, default=8, help='Number of experts in MoE head')
     parser.add_argument('--top_k', type=int, default=2, help='Number of experts to activate per token')
-    parser.add_argument('--router_aux_loss_factor', type=float, default=0.01, help='Weight for the router\'s auxiliary loss')
 
     # loss functions
     parser.add_argument('--ps_lambda', type=float, default=3.0, help='weight for ps_loss')
