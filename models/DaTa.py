@@ -5,7 +5,6 @@ from layers.RevIN import RevIN
 from layers.ema import EMA
 
 class SeriesDecomp(nn.Module):
-    """时间序列分解组件：使用EMA提取趋势，剩余部分作为季节性成分"""
 
     def __init__(self, alpha, learnable=False):
         super(SeriesDecomp, self).__init__()
@@ -13,9 +12,7 @@ class SeriesDecomp(nn.Module):
 
     def forward(self, x):
         # x: [Batch, Length, Channel]
-        # 提取趋势成分（使用EMA）
         trend = self.ema(x)
-        # 季节性成分 = 原始信号 - 趋势成分
         seasonal = x - trend
         return seasonal, trend
 
@@ -31,15 +28,12 @@ class DyT(nn.Module):
         return x * self.weight + self.bias
 
 class PatchEmbed(nn.Module):
-    """
-    使用2D卷积将时间序列数据嵌入为patch tokens。
-    """
 
     def __init__(self, patch_size, nvals, embedding_dim, step):
         super().__init__()
         self.conv = nn.Conv2d(
             in_channels=1,
-            out_channels=embedding_dim,  # 输出通道即 embedding_dim
+            out_channels=embedding_dim,
             kernel_size=(patch_size, nvals),
             stride=(step, nvals)
         )
@@ -47,10 +41,8 @@ class PatchEmbed(nn.Module):
     def forward(self, x):
         # x: [batch, seq_len, nvals]
         x = x.unsqueeze(1)  # [batch, 1, seq_len, nvals]
-        # 应用2D卷积。
-        x = self.conv(x)  # 输出形状: [batch, embedding_dim, num_patches, 1]
+        x = self.conv(x)  # [batch, embedding_dim, num_patches, 1]
         x = x.squeeze(-1)
-        # 调整为 [batch, num_patches, embedding_dim]
         x = x.permute(0, 2, 1)
         return x
 
@@ -58,7 +50,6 @@ class PatchEmbed(nn.Module):
 class PatchMixerLayer(nn.Module):
     def __init__(self, configs, patch_num, alpha_init, d_model):
         super().__init__()
-        # 跨patch交互模块，对 patch_num 维度进行操作
         #self.norm = nn.LayerNorm(d_model)
         self.DyT = DyT(num_features=d_model, alpha_init=alpha_init)
         #self.mamba = Mamba2(d_model=d_model, d_state=64, d_conv=4, expand=2)
@@ -72,11 +63,8 @@ class PatchMixerLayer(nn.Module):
 
     def forward(self, x):
         # x: [batch, patch_num, d_model]
-        #x_proj = self.norm(x)
-        #x_mamba = self.mamba(x_proj)
-        #x = x + x_mamba # 残差连接
         mlp_out = self.cross_patch(x)
-        x = x + mlp_out # 残差连接
+        x = x + mlp_out
         return x
 
 class TrendBlock(nn.Module):
@@ -92,8 +80,6 @@ class TrendBlock(nn.Module):
         self.baseline = nn.Sequential(
             nn.Linear(seq_len, pred_len),
             DyT(pred_len, alpha_init))
-        # 添加门控机制
-        # 修改：基于输入特征计算gate
         self.gate = nn.Sequential(
             nn.Linear(pred_len, 1),
             nn.Sigmoid()
@@ -104,12 +90,10 @@ class TrendBlock(nn.Module):
         base = self.baseline(x) 
         enhanced = self.enhanced(x)
         
-        # 修改：基于原始输入计算gate
         gate = self.gate(enhanced)  # [batch, nvals, pred_len]
         x = gate * enhanced + (1 - gate) * base
         return x
 
-# 新增 TrendAccumulator 类，实现趋势累积逻辑
 
 class TrendAccumulator(nn.Module):
 
@@ -130,8 +114,6 @@ class TrendAccumulator(nn.Module):
 
     def forward(self, trend_x):
         # trend_x: [batch, nvals, seq_len]
-        # 初始化累积张量，其形状为 [batch, nvals, pred_len]
-        # 并确保其位于与输入张量相同的设备上
         accumulated_trend = torch.zeros(
             trend_x.shape[0], 
             self.nvals, 
@@ -140,7 +122,7 @@ class TrendAccumulator(nn.Module):
         )
 
         for layer in self.layers:
-            residual_pred = layer(trend_x)  # 每层都基于原始输入预测残差
+            residual_pred = layer(trend_x)
             accumulated_trend = accumulated_trend + residual_pred
             
         return accumulated_trend
@@ -168,12 +150,10 @@ class Backbone(nn.Module):
         self.alpha_init = configs.alpha_init
         self.d_model = configs.d_model
         self.patch_num = int((self.lookback - self.patch_size) / self.step + 1)
-        # 添加EMA分解配置参数
         self.use_decomp = configs.use_decomp
         self.alpha = configs.alpha
         self.learnable_alpha = getattr(configs, "learnable_alpha", False)
 
-        # 初始化EMA分解组件
         if self.use_decomp:
             self.decomposition = SeriesDecomp(
                 alpha=self.alpha,
@@ -217,9 +197,7 @@ class Backbone(nn.Module):
         if self.use_decomp:
             # Decompose into seasonal and trend components
             seasonal_x, trend_x = self.decomposition(x)
-            #  使用 PatchEmbed 隐式创建 Patch
-            # 季节性部分处理：PatchEmbed -> PatchMixer -> Seasonal Head
-            seasonal_x = self.patch_embed(seasonal_x)  # 使用季节性分量进行 Patch Embedding 输出形状: [batch, num_patches, d_model]
+            seasonal_x = self.patch_embed(seasonal_x)  # [batch, num_patches, d_model]
             seasonal_x = self.dropout(seasonal_x)
             for PatchMixer_block in self.PatchMixer_blocks:
                 seasonal_x = PatchMixer_block(seasonal_x)
@@ -229,13 +207,10 @@ class Backbone(nn.Module):
             
             trend_x_T = trend_x.permute(0, 2, 1)
             trend_forecast_T = self.trend_accumulator(trend_x_T) # [batch, nvals, forecasting]
-            # 转置回来以匹配输出格式
             trend_forecast = trend_forecast_T.permute(0, 2, 1) # [batch, forecasting, nvals]
             
-            # 最终预测结果 = 季节性预测 + 趋势预测
             x = seasonal_forecast + trend_forecast
         else:
-            # 未使用分解时，走原始逻辑
             x = self.patch_embed(x)
             x = self.dropout(x)
             for PatchMixer_block in self.PatchMixer_blocks:
