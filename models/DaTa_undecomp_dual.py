@@ -1,14 +1,3 @@
-"""DaTa no-decomposition dual-branch ablation.
-
-Use this file as an independent model. The usual Model(configs) API is
-unchanged. Both ATO and SRP receive the SAME RevIN-normalized original input:
-
-    y = RevIN.denorm(SRP(x_norm) + ATO(x_norm))
-
-This variant deliberately does not read configs.use_decomp or configs.alpha.
-All trainable submodules and their forward computations match DaTa.
-"""
-
 __all__ = ['Model']
 
 import torch
@@ -52,8 +41,6 @@ class PatchEmbed(nn.Module):
 class PatchMixerLayer(nn.Module):
     def __init__(self, configs, patch_num, alpha_init, d_model):
         super().__init__()
-        # Kept for strict parameter-level consistency with original DaTa.
-        # The original forward() does not use this standalone DyT either.
         self.DyT = DyT(num_features=d_model, alpha_init=alpha_init)
         self.cross_patch = nn.Sequential(
             DyT(d_model, alpha_init),
@@ -148,8 +135,6 @@ class Backbone(nn.Module):
         self.d_model = configs.d_model
         self.patch_num = int((self.lookback - self.patch_size) / self.step + 1)
 
-        # No EMA initialization; no configs.use_decomp / configs.alpha access.
-        # Crucially, the ATO is ALWAYS initialized, just as in original DaTa.
         self.trend_accumulator = TrendAccumulator(configs, configs.d_layers)
 
         self.patch_embed = PatchEmbed(
