@@ -1,37 +1,41 @@
 import torch
 from torch import nn
 
-class EMA(nn.Module):
-    """
-    Exponential Moving Average (EMA) block to highlight the trend of time series
-    """
-    def __init__(self, alpha):
-        super(EMA, self).__init__()
-        # self.alpha = nn.Parameter(alpha)    # Learnable alpha
-        self.alpha = alpha
 
-    # Optimized implementation with O(1) time complexity
+class EMA(nn.Module):
+    """Exponential moving average initialized with the first observation."""
+
+    def __init__(self, ema_alpha_init, learnable=False):
+        super().__init__()
+        if not 0 <= ema_alpha_init <= 1:
+            raise ValueError("EMA alpha must be between zero and one")
+        if learnable:
+            self.alpha = nn.Parameter(torch.tensor(float(ema_alpha_init)))
+        else:
+            self.alpha = float(ema_alpha_init)
+
     def forward(self, x):
-        # x: [Batch, Input, Channel]
-        # self.alpha.data.clamp_(0, 1)        # Clamp learnable alpha to [0, 1]
-        _, t, _ = x.shape
-        powers = torch.flip(torch.arange(t, dtype=torch.double), dims=(0,))
-        weights = torch.pow((1 - self.alpha), powers).to('cuda')
-        divisor = weights.clone()
-        weights[1:] = weights[1:] * self.alpha
-        weights = weights.reshape(1, t, 1)
-        divisor = divisor.reshape(1, t, 1)
-        x = torch.cumsum(x * weights, dim=1)
-        x = torch.div(x, divisor)
-        return x.to(torch.float32)
-    
-    # # Naive implementation with O(n) time complexity
-    # def forward(self, x):
-    #     # self.alpha.data.clamp_(0, 1)        # Clamp learnable alpha to [0, 1]
-    #     s = x[:, 0, :]
-    #     res = [s.unsqueeze(1)]
-    #     for t in range(1, x.shape[1]):
-    #         xt = x[:, t, :]
-    #         s = self.alpha * xt + (1 - self.alpha) * s
-    #         res.append(s.unsqueeze(1))
-    #     return torch.cat(res, dim=1)
+        alpha = self.alpha
+        if isinstance(alpha, torch.Tensor):
+            alpha = alpha.clamp(0, 1)
+        elif alpha == 1:
+            return x
+        elif alpha == 0:
+            return x[:, :1].expand_as(x)
+        # Chunk the original weighted cumulative sum to avoid underflow.
+        if isinstance(alpha, float) and alpha <= 0.99:
+            parts = []
+            previous = x[:, :1].double()
+            for block in x.double().split(128, dim=1):
+                powers = torch.arange(block.size(1), device=x.device, dtype=torch.float64)
+                decay = (1 - alpha) ** powers
+                trend = (previous * (1 - alpha) + (block * alpha / decay[:, None]).cumsum(1)) * decay[:, None]
+                parts.append(trend)
+                previous = trend[:, -1:]
+            return torch.cat(parts, dim=1).to(x.dtype)
+        state = x[:, 0]
+        states = [state]
+        for observation in x[:, 1:].unbind(1):
+            state = state + alpha * (observation - state)
+            states.append(state)
+        return torch.stack(states, dim=1)
