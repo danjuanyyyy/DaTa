@@ -1,6 +1,8 @@
 from data_provider.data_factory import data_provider
 from exp.exp_basic import Exp_Basic
-from models import DaTa
+from models import DaTa, DaTa_Inverted, DaTa_undecomp_dual
+
+MODELS = {module.__name__.split(".")[-1]: module for module in (DaTa, DaTa_Inverted, DaTa_undecomp_dual)}
 from utils.tools import EarlyStopping, adjust_learning_rate, visual, test_params_flop
 from utils.metrics import metric, MAE, MSE
 
@@ -11,7 +13,6 @@ from torch import optim
 from torch.optim import lr_scheduler
 import torch.nn.functional as F
 from torch.autograd import Variable
-import psutil
 import threading
 import os
 import time
@@ -19,9 +20,6 @@ import time
 import warnings
 import matplotlib.pyplot as plt
 import numpy as np
-import torchvision
-from torchmetrics.regression import RelativeSquaredError, PearsonCorrCoef
-from ignite.metrics import MaximumMeanDiscrepancy
 
 warnings.filterwarnings('ignore')
 
@@ -50,16 +48,8 @@ class Exp_Main(Exp_Basic):
         self.patch_len_threshold = args.patch_len_threshold
         self.kl_loss = nn.KLDivLoss(reduction='none')
 
-    def _build_model(self, recons=False):
-        model_dict = {
-            'DaTa': DaTa,
-
-
-        }
-        if recons:
-            model = model_dict['Linear_recons'].Model(self.args).float()
-        else:
-            model = model_dict[self.args.model].Model(self.args).float()
+    def _build_model(self):
+        model = MODELS[self.args.model].Model(self.args).float()
 
         if self.args.use_multi_gpu and self.args.use_gpu:
             model = nn.DataParallel(model, device_ids=self.args.device_ids)
@@ -97,10 +87,10 @@ class Exp_Main(Exp_Basic):
         true_fft = torch.fft.rfft(true, dim=1)
         frequency_list = torch.abs(true_fft).mean(0).mean(-1)
         frequency_list[:1] = 0.0
-        top_index = torch.argmax(frequency_list)
+        top_index = max(1, torch.argmax(frequency_list).item())
         period = (true.shape[1] // top_index)
         patch_len = min(period // 2, self.patch_len_threshold)
-        stride = patch_len // 2
+        stride = max(1, patch_len // 2)
 
         # Patching
         true_patch = self.create_patches(true, patch_len, stride=stride)
@@ -163,9 +153,12 @@ class Exp_Main(Exp_Basic):
         var_sim = (2 * true_std * pred_std + 1e-5) / (true_var + pred_var + 1e-5)
 
         # Gradiant based dynamic weighting
-        corr_gradient = torch.autograd.grad(corr_loss, self.model.model.head.parameters(), create_graph=True)[0]
-        var_gradient = torch.autograd.grad(var_loss, self.model.model.head.parameters(), create_graph=True)[0]
-        mean_gradient = torch.autograd.grad(mean_loss, self.model.model.head.parameters(), create_graph=True)[0]
+        base_model = self.model.module if hasattr(self.model, 'module') else self.model
+        
+        corr_gradient = torch.autograd.grad(corr_loss, base_model.model.head.parameters(), create_graph=True)[0]
+        var_gradient = torch.autograd.grad(var_loss, base_model.model.head.parameters(), create_graph=True)[0]
+        mean_gradient = torch.autograd.grad(mean_loss, base_model.model.head.parameters(), create_graph=True)[0]
+        
         gradiant_avg = (corr_gradient + var_gradient + mean_gradient) / 3.0
 
         aplha = gradiant_avg.norm().detach() / corr_gradient.norm().detach()
@@ -174,34 +167,38 @@ class Exp_Main(Exp_Basic):
         gamma = gamma * torch.mean(linear_sim * var_sim).detach()
         return aplha, beta, gamma
 
-    def get_memory_usage(self):
-        process = psutil.Process(os.getpid())
-        mem_info = process.memory_info()
-        return mem_info.rss / (1024 * 1024)  # Convert bytes to MB
+    def _cuda_devices(self):
+        if self.device.type != 'cuda':
+            return []
+        if isinstance(self.model, nn.DataParallel):
+            return self.model.device_ids
+        return [self.device]
 
-    def get_gpu_memory_usage(self):
-        try:
-            gpu_usage = os.popen('nvidia-smi --query-gpu=memory.used --format=csv,nounits,noheader').read()
-            return int(gpu_usage.strip())  # Convert string to integer (MB)
-        except:
-            return 0
-    
-    def monitor_memory_usage(self, memory_usage_list, gpu_memory_usage_list, stop_event):
-        peak_memory_usage = 0
-        peak_gpu_memory_usage = 0
-        while not stop_event.is_set():
-            memory_usage = self.get_memory_usage()
-            gpu_memory_usage = self.get_gpu_memory_usage()
-            memory_usage_list.append(memory_usage)
-            gpu_memory_usage_list.append(gpu_memory_usage)
-    
-            if gpu_memory_usage > peak_gpu_memory_usage:
-                peak_gpu_memory_usage = gpu_memory_usage
-            if memory_usage > peak_memory_usage:
-                peak_memory_usage = memory_usage
-    
-            time.sleep(1)  
-        return peak_memory_usage, peak_gpu_memory_usage
+    def _synchronize_cuda(self, devices):
+        for device in devices:
+            torch.cuda.synchronize(device)
+
+    def _start_profiling(self, devices):
+        self._synchronize_cuda(devices)
+        for device in devices:
+            torch.cuda.reset_peak_memory_stats(device)
+        return time.perf_counter()
+
+    def _report_peak_memory(self, phase, devices):
+        for device in devices:
+            index = device if isinstance(device, int) else device.index
+            allocated = torch.cuda.max_memory_allocated(device) / (1024 ** 2)
+            reserved = torch.cuda.max_memory_reserved(device) / (1024 ** 2)
+            print(f"{phase} peak GPU memory (cuda:{index}): "
+                  f"{allocated:.2f} MiB allocated, {reserved:.2f} MiB reserved")
+
+    def _sample_gpu_memory(self, devices, stop, samples):
+        while True:
+            for device, device_samples in zip(devices, samples):
+                device_samples.append((torch.cuda.memory_allocated(device),
+                                       torch.cuda.memory_reserved(device)))
+            if stop.wait(1.0):
+                return
 
     def vali(self, vali_data, vali_loader, criterion):
         total_loss = []
@@ -222,21 +219,9 @@ class Exp_Main(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        if 'Linear' in self.args.model or 'TST' in self.args.model or 'Mixer' in self.args.model or 'Patch' in self.args.model:
-                            outputs = self.model(batch_x)
-                        else:
-                            if self.args.output_attention:
-                                outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                            else:
-                                outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
-                else:
-                    if 'Linear' in self.args.model or 'TST' in self.args.model or 'Mixer' in self.args.model or 'Patch' in self.args.model:
                         outputs = self.model(batch_x)
-                    else:
-                        if self.args.output_attention:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                        else:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                else:
+                    outputs = self.model(batch_x)
                 f_dim = -1 if self.args.features == 'MS' else 0
                 outputs = outputs[:, -self.args.pred_len:, f_dim:]
                 batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
@@ -264,16 +249,13 @@ class Exp_Main(Exp_Basic):
         if not os.path.exists(path):
             os.makedirs(path)
 
-        time_now = time.time()
-        epoch_time_sum = 0
         train_steps = len(train_loader)
         early_stopping = EarlyStopping(patience=self.args.patience, verbose=True)
 
         model_optim = self._select_optimizer()
         criterion = self._select_criterion()
 
-        if self.args.use_amp:
-            scaler = torch.cuda.amp.GradScaler()
+        scaler = torch.cuda.amp.GradScaler() if self.args.use_amp else None
 
         scheduler = lr_scheduler.OneCycleLR(optimizer=model_optim,
                                             steps_per_epoch=train_steps,
@@ -281,27 +263,53 @@ class Exp_Main(Exp_Basic):
                                             epochs=self.args.train_epochs,
                                             max_lr=self.args.learning_rate)
 
-        time_list = []
-        memory_usage_list = []
-        gpu_memory_usage_list = []
-        stop_event = threading.Event()
-        process = psutil.Process()
-        ram_before = process.memory_info().rss / 1024 ** 2
-        
-        monitor_thread = threading.Thread(target=self.monitor_memory_usage, args=(memory_usage_list, gpu_memory_usage_list, stop_event))
-        monitor_thread.start()
-    
-        step_times = []
-        RAM_Usage_list = []
+        cuda_devices = self._cuda_devices()
+        samples = [[] for _ in cuda_devices]
+        stop = threading.Event()
+        if cuda_devices:
+            monitor = threading.Thread(target=self._sample_gpu_memory,
+                                       args=(cuda_devices, stop, samples))
+            monitor.start()
+        try:
+            self._train_epochs(setting, train_loader, vali_data, vali_loader, test_data, test_loader,
+                               path, model_optim, criterion, scheduler, early_stopping,
+                               scaler, cuda_devices)
+        finally:
+            if cuda_devices:
+                stop.set()
+                monitor.join()
+
+        for device, device_samples in zip(cuda_devices, samples):
+            if device_samples:
+                index = device if isinstance(device, int) else device.index
+                allocated, reserved = (sum(values) / len(device_samples) / (1024 ** 2)
+                                       for values in zip(*device_samples))
+                print(f"Training average GPU memory (cuda:{index}, {len(device_samples)} samples): "
+                      f"{allocated:.2f} MiB allocated, {reserved:.2f} MiB reserved")
+
+        best_model_path = path + '/' + 'checkpoint.pth'
+        self.model.load_state_dict(torch.load(best_model_path, map_location=self.device))
+
+        return self.model
+
+    def _train_epochs(self, setting, train_loader, vali_data, vali_loader, test_data, test_loader,
+                      path, model_optim, criterion, scheduler, early_stopping, scaler, cuda_devices):
+        train_steps = len(train_loader)
+        time_now = time.time()
+        train_started = self._start_profiling(cuda_devices)
+        train_epoch_seconds = 0.0
+        completed_epochs = 0
+        step_seconds = 0.0
+        completed_steps = 0
 
         for epoch in range(self.args.train_epochs):
             iter_count = 0
             train_loss = []
 
             self.model.train()
-            epoch_time = time.time()
+            epoch_time = time.perf_counter()
             for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(train_loader):
-                step_start_time = time.time()
+                step_started = time.perf_counter()
                 iter_count += 1
                 model_optim.zero_grad()
                 batch_x = batch_x.float().to(self.device)
@@ -319,13 +327,7 @@ class Exp_Main(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        if 'Linear' in self.args.model or 'TST' in self.args.model or 'Mixer' in self.args.model or 'Patch' in self.args.model:
-                            outputs = self.model(batch_x)
-                        else:
-                            if self.args.output_attention:
-                                outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                            else:
-                                outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                        outputs = self.model(batch_x)
 
                         f_dim = -1 if self.args.features == 'MS' else 0
                         outputs = outputs[:, -self.args.pred_len:, f_dim:]
@@ -337,13 +339,7 @@ class Exp_Main(Exp_Basic):
                         train_loss.append(loss.item())
 
                 else:
-                    if 'Linear' in self.args.model or 'TST' in self.args.model or 'Mixer' in self.args.model or 'Patch' in self.args.model:
-                        outputs = self.model(batch_x)
-                    else:
-                        if self.args.output_attention:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                        else:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark, batch_y)
+                    outputs = self.model(batch_x)
 
                     f_dim = -1 if self.args.features == 'MS' else 0
                     outputs = outputs[:, -self.args.pred_len:, f_dim:]
@@ -377,12 +373,14 @@ class Exp_Main(Exp_Basic):
                 if self.args.lradj == 'TST':
                     adjust_learning_rate(model_optim, scheduler, epoch + 1, self.args, printout=False)
                     scheduler.step()
-                step_time = time.time() - step_start_time
-                step_times.append(step_time)
+                step_seconds += time.perf_counter() - step_started
+                completed_steps += 1
 
-            print("Epoch: {} cost time: {}".format(epoch + 1, time.time() - epoch_time))
-            epoch_time_sum += time.time() - epoch_time
-
+            self._synchronize_cuda(cuda_devices)
+            epoch_seconds = time.perf_counter() - epoch_time
+            train_epoch_seconds += epoch_seconds
+            completed_epochs += 1
+            print(f"Epoch: {epoch + 1} cost time: {epoch_seconds:.6f}")
             train_loss = np.average(train_loss)
             vali_loss = self.vali(vali_data, vali_loader, criterion)
             test_loss = self.vali(test_data, test_loader, criterion)
@@ -391,34 +389,15 @@ class Exp_Main(Exp_Basic):
                 epoch + 1, train_steps, train_loss, vali_loss, test_loss))
             early_stopping(vali_loss, self.model, path)
             
-            ram_after = process.memory_info().rss / 1024 ** 2
-            RAM_usage = ram_after - ram_before
-            RAM_Usage_list.append(RAM_usage)
-        
             if early_stopping.early_stop:
                 print("Early stopping")
-
-                stop_event.set()
-                monitor_thread.join()
-                peak_memory_usage = max(memory_usage_list) if memory_usage_list else 0
-                peak_gpu_memory_usage = max(gpu_memory_usage_list) if gpu_memory_usage_list else 0
-                average_memory_usage = sum(memory_usage_list) / len(memory_usage_list) if memory_usage_list else 0
-                average_gpu_memory_usage = sum(gpu_memory_usage_list) / len(gpu_memory_usage_list) if gpu_memory_usage_list else 0
-                average_step_time = sum(step_times) / len(step_times) if step_times else 0
-                
-                print(f"Average time per step: {average_step_time:.6f} seconds")
-                print(f"Peak GPU memory usage: {peak_gpu_memory_usage:.2f} MB")
-                print(f"Peak RAM usage: {peak_memory_usage:.2f} MB")
-                print(f"Average GPU memory usage: {average_gpu_memory_usage:.2f} MB")
-                print(f"Average RAM usage: {average_memory_usage:.2f} MB")
-                print(f"(original) RAM usage per epoch: {RAM_usage:.2f} MB")
-                folder_path = './results/' + setting + '/'
-                if not os.path.exists(folder_path):
-                    os.makedirs(folder_path)
-                f = open("result.txt", 'a')
-                f.write('epoch_time_sum:{}, epoch:{}, epoch_time_avg:{}'.format(epoch_time_sum, epoch + 1,
-                                                                                epoch_time_sum / (epoch + 1)))
-                f.write('\n')
+                folder_path = os.path.join('./results', setting)
+                os.makedirs(folder_path, exist_ok=True)
+                with open("result.txt", "a") as result_file:
+                    result_file.write(
+                        f"epoch_time_sum:{train_epoch_seconds}, epoch:{completed_epochs}, "
+                        f"epoch_time_avg:{train_epoch_seconds / completed_epochs}\n"
+                    )
                 break
 
             if self.args.lradj != 'TST':
@@ -426,38 +405,23 @@ class Exp_Main(Exp_Basic):
             else:
                 print('Updating learning rate to {}'.format(scheduler.get_last_lr()[0]))
 
-        if not early_stopping.early_stop:
-            stop_event.set()
-            monitor_thread.join()
-
-            peak_memory_usage = max(memory_usage_list) if memory_usage_list else 0
-            peak_gpu_memory_usage = max(gpu_memory_usage_list) if gpu_memory_usage_list else 0
-            average_memory_usage = sum(memory_usage_list) / len(memory_usage_list) if memory_usage_list else 0
-            average_gpu_memory_usage = sum(gpu_memory_usage_list) / len(gpu_memory_usage_list) if gpu_memory_usage_list else 0
-            average_step_time = sum(step_times) / len(step_times) if step_times else 0
-
-            print(f"Average time per step: {average_step_time:.6f} seconds")
-            print(f"Peak GPU memory usage: {peak_gpu_memory_usage:.2f} MB")
-            print(f"Peak RAM usage: {peak_memory_usage:.2f} MB")
-            print(f"Average GPU memory usage: {average_gpu_memory_usage:.2f} MB")
-            print(f"Average RAM usage: {average_memory_usage:.2f} MB")
-            if RAM_Usage_list:
-                avg_ram_per_epoch = sum(RAM_Usage_list) / len(RAM_Usage_list)
-                print(f"(original) Average RAM usage per epoch: {avg_ram_per_epoch:.2f} MB")
-                
-        best_model_path = path + '/' + 'checkpoint.pth'
-        self.model.load_state_dict(torch.load(best_model_path))
-
-        return self.model
+        self._synchronize_cuda(cuda_devices)
+        print(f"Total training time (including validation): "
+              f"{time.perf_counter() - train_started:.6f} seconds")
+        if completed_epochs:
+            print(f"Training epoch time (sum / mean): {train_epoch_seconds:.6f} / "
+                  f"{train_epoch_seconds / completed_epochs:.6f} seconds")
+        if completed_steps:
+            print(f"Average training time per step: {step_seconds / completed_steps:.6f} seconds")
+        self._report_peak_memory("Training", cuda_devices)
 
     def test(self, setting, test=0):
         test_data, test_loader = self._get_data(flag='test')
 
         if test:
             print('loading model')
-            self.model.load_state_dict(torch.load(os.path.join('./checkpoints/' + setting, 'checkpoint.pth')))
-        infer_time_sum = 0
-        batch_sum = len(test_data)
+            checkpoint = os.path.join(self.args.checkpoints, setting, 'checkpoint.pth')
+            self.model.load_state_dict(torch.load(checkpoint, map_location=self.device))
         preds = []
         trues = []
         inputx = []
@@ -466,6 +430,10 @@ class Exp_Main(Exp_Basic):
             os.makedirs(folder_path)
 
         self.model.eval()
+        cuda_devices = self._cuda_devices()
+        self._start_profiling(cuda_devices)
+        inference_seconds = 0.0
+        inference_batches = 0
         with torch.no_grad():
             for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in enumerate(test_loader):
                 batch_x = batch_x.float().to(self.device)
@@ -477,31 +445,18 @@ class Exp_Main(Exp_Basic):
                 # decoder input
                 dec_inp = torch.zeros_like(batch_y[:, -self.args.pred_len:, :]).float()
                 dec_inp = torch.cat([batch_y[:, :self.args.label_len, :], dec_inp], dim=1).float().to(self.device)
-                # encoder - decoder
+                # Time the forward pass after preparing the inputs.
+                self._synchronize_cuda(cuda_devices)
+                inference_started = time.perf_counter()
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        if 'Linear' in self.args.model or 'TST' in self.args.model or 'Mixer' in self.args.model or 'Patch' in self.args.model:
-                            outputs = self.model(batch_x)
-                        else:
-                            if self.args.output_attention:
-                                outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                            else:
-                                outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
-                else:
-                    if 'Linear' in self.args.model or 'TST' in self.args.model or 'Mixer' in self.args.model or 'Patch' in self.args.model:
-                        torch.cuda.synchronize()
-                        start = time.time()
                         outputs = self.model(batch_x)
-                        torch.cuda.synchronize()
-                        end = time.time()
-                        infer_time_sum = infer_time_sum + (end - start)
-                    else:
-                        if self.args.output_attention:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
+                else:
+                    outputs = self.model(batch_x)
 
-                        else:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
-
+                self._synchronize_cuda(cuda_devices)
+                inference_seconds += time.perf_counter() - inference_started
+                inference_batches += 1
                 f_dim = -1 if self.args.features == 'MS' else 0
                 outputs = outputs[:, -self.args.pred_len:, f_dim:]
                 batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
@@ -519,6 +474,12 @@ class Exp_Main(Exp_Basic):
                     gt = np.concatenate((input[0, :, -1], true[0, :, -1]), axis=0)
                     pd = np.concatenate((input[0, :, -1], pred[0, :, -1]), axis=0)
                     visual(gt, pd, os.path.join(folder_path, str(i) + '.pdf'))
+
+        print(f"Total test forward time: {inference_seconds:.6f} seconds")
+        if inference_batches:
+            print(f"Average test forward time per batch: "
+                  f"{inference_seconds / inference_batches:.6f} seconds")
+        self._report_peak_memory("Test", cuda_devices)
 
         if self.args.test_flop:
             test_params_flop(self.model, (batch_x.shape[1], batch_x.shape[2]))
@@ -572,21 +533,9 @@ class Exp_Main(Exp_Basic):
                 # encoder - decoder
                 if self.args.use_amp:
                     with torch.cuda.amp.autocast():
-                        if 'Linear' in self.args.model or 'TST' in self.args.model or 'Mixer' in self.args.model or 'Patch' in self.args.model:
-                            outputs = self.model(batch_x)
-                        else:
-                            if self.args.output_attention:
-                                outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                            else:
-                                outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
-                else:
-                    if 'Linear' in self.args.model or 'TST' in self.args.model or 'Mixer' in self.args.model or 'Patch' in self.args.model:
                         outputs = self.model(batch_x)
-                    else:
-                        if self.args.output_attention:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)[0]
-                        else:
-                            outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
+                else:
+                    outputs = self.model(batch_x)
                 pred = outputs.detach().cpu().numpy()
                 preds.append(pred)
 
