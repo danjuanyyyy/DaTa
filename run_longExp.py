@@ -1,7 +1,7 @@
 import argparse
 import os
 import torch
-from exp.exp_main import Exp_Main
+from exp.exp_main import Exp_Main, MODELS
 import random
 import numpy as np
 
@@ -14,8 +14,7 @@ if __name__ == '__main__':
     # basic config
     parser.add_argument('--is_training', type=int, required=True, default=1, help='status')
     parser.add_argument('--model_id', type=str, required=True, default='test', help='model id')
-    parser.add_argument('--model', type=str, required=True, default='Autoformer',
-                        help='model name, options: [Autoformer, Informer, Transformer]')
+    parser.add_argument('--model', type=str, required=True, choices=sorted(MODELS))
 
     # data loader
     parser.add_argument('--data', type=str, required=True, default='ETTm1', help='dataset type')
@@ -92,12 +91,21 @@ if __name__ == '__main__':
     parser.add_argument('--devices', type=str, default='0,1', help='device ids of multile gpus')
     parser.add_argument('--test_flop', action='store_true', default=False, help='See utils/tools for usage')
 
-    #DaTa
+    #PatchMixer
     parser.add_argument('--mixer_kernel_size', type=int, default=8, help='patchmixer-kernel')
     # parser.add_argument('--a', type=int, default=1, help='degree of patches aggregation, limited to 1-N, other value for N')
     parser.add_argument('--loss_flag', type=int, default=2, help='loss function flag, 0 for MSE, 1 for MAE, 2 for both of MSE & MAE, 3 for SmoothL1loss')
+
     parser.add_argument('--alpha_init', type=float, default=0.5, help='dyt-alpha')
+    parser.add_argument('--reduced_nvals', type=int, default=64, help='dimension after variable projection')
+    parser.add_argument('--use_var_proj', type=int, default=0, help='whether to use variable projection layer')
+    # 添加用于 Tucker 分解的秩参数
+    parser.add_argument('--rank1', type=int, default=None, help='Rank for the first Tucker decomposition layer')
+    parser.add_argument('--rank2', type=int, default=None, help='Rank for the second Tucker decomposition layer')
+    #moe
+    parser.add_argument('--num_experts', type=int, default=8, help='Number of experts in MoE head')
     parser.add_argument('--top_k', type=int, default=2, help='Number of experts to activate per token')
+    parser.add_argument('--router_aux_loss_factor', type=float, default=0.01, help='Weight for the router\'s auxiliary loss')
 
     # loss functions
     parser.add_argument('--ps_lambda', type=float, default=3.0, help='weight for ps_loss')
@@ -105,9 +113,10 @@ if __name__ == '__main__':
     parser.add_argument('--patch_len_threshold', type=int, default=24, help='patch length threshold')
 
     # Moving Average
-    parser.add_argument('--use_decomp', type=bool, default=True, help='time series decompose')
+    parser.add_argument('--use_decomp', type=int, choices=(0, 1), default=1, help='time series decompose')
     parser.add_argument('--ma_type', type=str, default='ema', help='reg, ema, dema')
     parser.add_argument('--alpha', type=float, default=0.3, help='alpha')
+    parser.add_argument('--learnable_alpha', type=int, default=0, help='whether EMA alpha is learnable; 0 fixed, 1 learnable')
 
 
     args = parser.parse_args()
@@ -122,10 +131,10 @@ if __name__ == '__main__':
     args.use_gpu = True if torch.cuda.is_available() and args.use_gpu else False
 
     if args.use_gpu and args.use_multi_gpu:
-        args.dvices = args.devices.replace(' ', '')
-        device_ids = args.devices.split(',')
-        args.device_ids = [int(id_) for id_ in device_ids]
-        args.gpu = args.device_ids[0]
+        args.devices = args.devices.replace(' ', '')
+        device_ids = [int(id_) for id_ in args.devices.split(',') if id_ != '']
+        args.device_ids = list(range(len(device_ids)))
+        args.gpu = 0
 
     print('Args in experiment:')
     print(args)
